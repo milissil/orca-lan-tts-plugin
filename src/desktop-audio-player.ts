@@ -16,7 +16,7 @@ import {
   type EdgeTtsSynthesisOutput
 } from './edge-tts-client'
 import { DEFAULT_EDGE_VOICE, isValidMp3Buffer } from './edge-tts-protocol'
-import { StreamingSentenceSplitter } from './speech-text-cleaner'
+import { isSilentAssistantPlaceholder, StreamingSentenceSplitter } from './speech-text-cleaner'
 
 const MAX_DEDUPE_KEYS = 500
 const PLAYBACK_TIMEOUT_MS = 45_000
@@ -95,6 +95,8 @@ export type DesktopPlaybackItem = {
   abortController?: AbortController
 }
 
+export type PlaybackTransition = 'started' | 'ended' | 'queue_updated'
+
 export type DesktopAudioPlayerOptions = {
   ffplayPath?: string | null
   synthesize?: (input: EdgeTtsSynthesisInput) => Promise<EdgeTtsSynthesisOutput>
@@ -106,6 +108,7 @@ export type DesktopAudioPlayerOptions = {
   log?: (message: string) => void
   onStateChange?: (state: {
     playing: boolean
+    transition: PlaybackTransition
     queueLength: number
     backend: 'ffplay' | 'powershell' | null
     reason: string
@@ -143,7 +146,7 @@ export class DesktopAudioPlayer {
   private readonly queue: DesktopPlaybackItem[] = []
   private readonly seenKeys = new Set<string>()
   private generation = 0
-  private draining = false
+  private activeDrainGen: number | null = null
   private playing = false
   private activeBackend: 'ffplay' | 'powershell' | null = null
   private activeChild: ChildProcess | null = null
@@ -190,7 +193,7 @@ export class DesktopAudioPlayer {
 
   rememberReplyText(rawText: string): void {
     const trimmed = rawText.trim()
-    if (trimmed) {
+    if (trimmed && !isSilentAssistantPlaceholder(trimmed)) {
       this.lastReplyText = trimmed
     }
   }
@@ -291,7 +294,7 @@ export class DesktopAudioPlayer {
     signal?.addEventListener('abort', onExtAbort, { once: true })
 
     this.playing = true
-    this.emitState('sample_start')
+    this.emitState('started', 'sample_start')
     try {
       const res = await this.playBufferInternal(mp3, clampSpeechRate(rate), controller.signal)
       return res
@@ -303,7 +306,7 @@ export class DesktopAudioPlayer {
       if (this.generation === myGen) {
         this.playing = false
         this.activeBackend = null
-        this.emitState('sample_end')
+        this.emitState('ended', 'sample_end')
       }
     }
   }
@@ -311,9 +314,9 @@ export class DesktopAudioPlayer {
   private pushItem(item: DesktopPlaybackItem): void {
     this.queue.push(item)
     this.kickPrefetch()
-    this.emitState('enqueued')
-    if (!this.draining) {
-      void this.drainQueue()
+    this.emitState('queue_updated', 'enqueued')
+    if (this.activeDrainGen !== this.generation) {
+      void this.drainQueue(this.generation)
     }
   }
 
@@ -332,6 +335,7 @@ export class DesktopAudioPlayer {
           rate: 1,
           pitch: '+0Hz',
           proxyUrl: item.proxyUrl,
+          onLog: (m) => this.log(m),
           signal: controller.signal
         })
         // Attach a no-op rejection handler so aborts never trigger unhandledRejection.
@@ -341,10 +345,11 @@ export class DesktopAudioPlayer {
     }
   }
 
-  private emitState(reason: string): void {
+  private emitState(transition: PlaybackTransition, reason: string): void {
     try {
       this.onStateChange?.({
         playing: this.playing,
+        transition,
         queueLength: this.queue.length,
         backend: this.activeBackend,
         reason
@@ -354,12 +359,11 @@ export class DesktopAudioPlayer {
     }
   }
 
-  private async drainQueue(): Promise<void> {
-    if (this.draining) {
+  private async drainQueue(myGen: number): Promise<void> {
+    if (this.activeDrainGen === myGen) {
       return
     }
-    this.draining = true
-    const myGen = this.generation
+    this.activeDrainGen = myGen
 
     try {
       while (this.generation === myGen && this.queue.length > 0) {
@@ -368,7 +372,7 @@ export class DesktopAudioPlayer {
         this.lastSpokenPreview = item.text.slice(0, 120)
         if (!this.playing) {
           this.playing = true
-          this.emitState('playback_start')
+          this.emitState('started', 'playback_start')
         }
 
         let synth: EdgeTtsSynthesisOutput
@@ -379,7 +383,8 @@ export class DesktopAudioPlayer {
               voice: item.voice,
               rate: 1,
               pitch: '+0Hz',
-              proxyUrl: item.proxyUrl
+              proxyUrl: item.proxyUrl,
+              onLog: (m) => this.log(m)
             }))
         } catch (err) {
           if (this.generation !== myGen) {
@@ -418,11 +423,16 @@ export class DesktopAudioPlayer {
         }
       }
     } finally {
-      this.draining = false
-      if (this.generation === myGen && this.playing) {
-        this.playing = false
-        this.activeBackend = null
-        this.emitState('playback_end')
+      if (this.generation === myGen) {
+        this.activeDrainGen = null
+        if (this.playing) {
+          this.playing = false
+          this.activeBackend = null
+          this.emitState('ended', 'playback_end')
+        }
+        if (this.queue.length > 0) {
+          void this.drainQueue(myGen)
+        }
       }
     }
   }
@@ -643,6 +653,7 @@ export class DesktopAudioPlayer {
 
   stopAll(reason = 'stopped'): void {
     this.generation += 1
+    this.activeDrainGen = null
     for (const item of this.queue) {
       try {
         item.abortController?.abort()
@@ -662,8 +673,9 @@ export class DesktopAudioPlayer {
     const wasPlaying = this.playing
     this.playing = false
     this.activeBackend = null
-    if (wasPlaying) {
-      this.emitState(reason)
+    // Only signal 'ended' for real playback stops; replay/direct_sample immediately restart playback.
+    if (wasPlaying && reason !== 'replay' && reason !== 'direct_sample' && reason !== 'disposed') {
+      this.emitState('ended', reason)
     }
   }
 

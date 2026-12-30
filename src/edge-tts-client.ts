@@ -4,7 +4,9 @@
  */
 import { execFile } from 'node:child_process'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import net from 'node:net'
+import path from 'node:path'
 import tls from 'node:tls'
 import { URL } from 'node:url'
 import {
@@ -21,9 +23,11 @@ import {
   generateSecMsGecV2
 } from './edge-tts-protocol'
 
-const CONNECT_TIMEOUT_MS = 8_000
+const DIRECT_CONNECT_TIMEOUT_MS = 4_500
+const PROXY_CONNECT_TIMEOUT_MS = 6_000
 const WS_TIMEOUT_MS = 18_000
-const SYSTEM_PROXY_CACHE_TTL_MS = 15_000
+const SYSTEM_PROXY_CACHE_TTL_MS = 10_000
+const STICKY_FALLBACK_PROXY_TTL_MS = 120_000
 
 export type EdgeTtsError = Error & {
   statusCode?: number
@@ -39,8 +43,10 @@ export type EdgeTtsSynthesisInput = {
   env?: Record<string, string | undefined>
   readSystemProxy?: () => Promise<string | null>
   attemptOnce?: (params: EdgeTtsAttemptInput) => Promise<Buffer>
+  onLog?: (message: string) => void
   signal?: AbortSignal
   timeoutMs?: number
+  connectTimeoutMs?: number
 }
 
 export type EdgeTtsAttemptInput = {
@@ -52,6 +58,7 @@ export type EdgeTtsAttemptInput = {
   proxyUrl: string | null
   signal?: AbortSignal
   timeoutMs?: number
+  connectTimeoutMs?: number
 }
 
 export type EdgeTtsSynthesisOutput = {
@@ -123,6 +130,26 @@ export function parseWindowsProxyServer(raw: string | null | undefined): string 
 }
 
 let cachedSystemProxy: { at: number; value: string | null } | null = null
+let stickyFallbackProxy: { at: number; proxyUrl: string } | null = null
+
+export function resetEdgeTtsClientStateForTest(): void {
+  cachedSystemProxy = null
+  stickyFallbackProxy = null
+  clockSkewSeconds = 0
+}
+
+function resolveWindowsRegExe(): string {
+  const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+  const candidate = path.join(sysRoot, 'System32', 'reg.exe')
+  try {
+    if (fs.existsSync(candidate)) {
+      return candidate
+    }
+  } catch {
+    // ignore
+  }
+  return 'reg'
+}
 
 export async function readWindowsSystemProxyUrl(): Promise<string | null> {
   if (process.platform !== 'win32') {
@@ -132,33 +159,40 @@ export async function readWindowsSystemProxyUrl(): Promise<string | null> {
   if (cachedSystemProxy && now - cachedSystemProxy.at < SYSTEM_PROXY_CACHE_TTL_MS) {
     return cachedSystemProxy.value
   }
-  const value = await new Promise<string | null>((resolve) => {
+  const regExe = resolveWindowsRegExe()
+  const outcome = await new Promise<{ ok: boolean; value: string | null }>((resolve) => {
     try {
       execFile(
-        'reg',
+        regExe,
         ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-        { timeout: 1500, windowsHide: true },
+        { timeout: 3_000, windowsHide: true },
         (err, stdout) => {
           if (err || typeof stdout !== 'string') {
-            resolve(null)
+            resolve({ ok: false, value: null })
             return
           }
           const enableMatch = /\bProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i.exec(stdout)
           const enabled = enableMatch ? Number(enableMatch[1]) !== 0 : false
           if (!enabled) {
-            resolve(null)
+            resolve({ ok: true, value: null })
             return
           }
           const serverMatch = /\bProxyServer\s+REG_SZ\s+([^\r\n]+)/i.exec(stdout)
-          resolve(serverMatch ? parseWindowsProxyServer(serverMatch[1]) : null)
+          resolve({
+            ok: true,
+            value: serverMatch ? parseWindowsProxyServer(serverMatch[1]) : null
+          })
         }
       )
     } catch {
-      resolve(null)
+      resolve({ ok: false, value: null })
     }
   })
-  cachedSystemProxy = { at: Date.now(), value }
-  return value
+  // Never cache failed/timed-out reg queries as null; retry fresh next call.
+  if (outcome.ok) {
+    cachedSystemProxy = { at: Date.now(), value: outcome.value }
+  }
+  return outcome.value
 }
 
 export function collectEnvProxyCandidates(env: Record<string, string | undefined>): string[] {
@@ -206,7 +240,7 @@ function openTlsSocket(
   targetHost: string,
   targetPort: number,
   proxyRaw: string | null,
-  connectTimeoutMs = CONNECT_TIMEOUT_MS,
+  connectTimeoutMs = proxyRaw ? PROXY_CONNECT_TIMEOUT_MS : DIRECT_CONNECT_TIMEOUT_MS,
   signal?: AbortSignal
 ): Promise<tls.TLSSocket> {
   if (signal?.aborted) {
@@ -379,11 +413,13 @@ export async function synthesizeEdgeMp3Once(params: EdgeTtsAttemptInput): Promis
     `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>` +
     `<voice name='${safeVoice}'><prosody pitch='${pitchStr}' rate='${rateStr}' volume='+0%'>${escaped}</prosody></voice></speak>`
 
+  const defaultConnectTimeout = proxyUrl ? PROXY_CONNECT_TIMEOUT_MS : DIRECT_CONNECT_TIMEOUT_MS
+  const effectiveConnectTimeout = Math.min(params.connectTimeoutMs ?? defaultConnectTimeout, timeoutMs)
   const socket = await openTlsSocket(
     EDGE_TTS_WSS_HOST,
     EDGE_TTS_WSS_PORT,
     proxyUrl,
-    Math.min(CONNECT_TIMEOUT_MS, timeoutMs),
+    effectiveConnectTimeout,
     signal
   )
 
@@ -653,7 +689,42 @@ export async function synthesizeEdgeMp3(
     return { audio, route: formatProxyRouteLabel(normalized) }
   }
 
-  // Empty proxyUrl: direct first (Mihomo TUN compatible), fallback to env & Windows WinINET proxy.
+  // Empty proxyUrl: try sticky working fallback proxy first if active (<120s), else direct first
+  // (fast 4.5s connect timeout) with smooth fallback to env & Windows WinINET system proxy.
+  const now = Date.now()
+  const useCustomMocks = Boolean(input.attemptOnce || input.env || input.readSystemProxy)
+  const activeSticky =
+    !useCustomMocks &&
+    stickyFallbackProxy &&
+    now - stickyFallbackProxy.at < STICKY_FALLBACK_PROXY_TTL_MS
+      ? stickyFallbackProxy.proxyUrl
+      : null
+
+  if (activeSticky) {
+    try {
+      const audio = await runWithClockSkewRetry(attemptOnce, {
+        text: input.text,
+        voice,
+        rate,
+        pitch,
+        proxyUrl: activeSticky,
+        signal: input.signal,
+        timeoutMs: input.timeoutMs,
+        connectTimeoutMs: input.connectTimeoutMs ?? PROXY_CONNECT_TIMEOUT_MS
+      })
+      stickyFallbackProxy = { at: Date.now(), proxyUrl: activeSticky }
+      return { audio, route: formatProxyRouteLabel(activeSticky) }
+    } catch (stickyErr) {
+      stickyFallbackProxy = null
+      if (input.signal?.aborted) {
+        throw stickyErr
+      }
+      input.onLog?.(
+        `sticky ${formatProxyRouteLabel(activeSticky)} failed (${stickyErr instanceof Error ? stickyErr.message : String(stickyErr)}), retrying direct`
+      )
+    }
+  }
+
   try {
     const audio = await runWithClockSkewRetry(attemptOnce, {
       text: input.text,
@@ -662,7 +733,8 @@ export async function synthesizeEdgeMp3(
       pitch,
       proxyUrl: null,
       signal: input.signal,
-      timeoutMs: input.timeoutMs
+      timeoutMs: input.timeoutMs,
+      connectTimeoutMs: input.connectTimeoutMs ?? DIRECT_CONNECT_TIMEOUT_MS
     })
     return { audio, route: 'direct' }
   } catch (directError) {
@@ -674,9 +746,28 @@ export async function synthesizeEdgeMp3(
     if (systemProxy && !fallbacks.includes(systemProxy)) {
       fallbacks.push(systemProxy)
     }
+    const directMsg = directError instanceof Error ? directError.message : String(directError)
     if (fallbacks.length === 0) {
+      // Transient direct TLS timeout with no system/env proxy: retry direct once quickly before failing.
+      if (/edge_tls_timeout|ECONNRESET|ETIMEDOUT/i.test(directMsg)) {
+        input.onLog?.(`direct failed (${directMsg}) with no proxy configured, retrying direct once`)
+        const audio = await runWithClockSkewRetry(attemptOnce, {
+          text: input.text,
+          voice,
+          rate,
+          pitch,
+          proxyUrl: null,
+          signal: input.signal,
+          timeoutMs: input.timeoutMs,
+          connectTimeoutMs: input.connectTimeoutMs ?? DIRECT_CONNECT_TIMEOUT_MS
+        })
+        return { audio, route: 'direct' }
+      }
       throw directError
     }
+    input.onLog?.(
+      `direct failed (${directMsg}), falling back to ${fallbacks.map((p) => formatProxyRouteLabel(p)).join(', ')}`
+    )
     let lastError: unknown = directError
     for (const proxyUrl of fallbacks) {
       if (input.signal?.aborted) {
@@ -690,8 +781,12 @@ export async function synthesizeEdgeMp3(
           pitch,
           proxyUrl,
           signal: input.signal,
-          timeoutMs: input.timeoutMs
+          timeoutMs: input.timeoutMs,
+          connectTimeoutMs: input.connectTimeoutMs ?? PROXY_CONNECT_TIMEOUT_MS
         })
+        if (!useCustomMocks) {
+          stickyFallbackProxy = { at: Date.now(), proxyUrl }
+        }
         return { audio, route: formatProxyRouteLabel(proxyUrl) }
       } catch (proxyError) {
         lastError = proxyError

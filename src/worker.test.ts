@@ -18,6 +18,7 @@ import {
   collectEnvProxyCandidates,
   normalizeHttpProxyUrl,
   parseWindowsProxyServer,
+  resetEdgeTtsClientStateForTest,
   synthesizeEdgeMp3
 } from './edge-tts-client'
 import {
@@ -41,7 +42,11 @@ import {
   type OrcaPipeRpcTransport
 } from './orca-pipe-rpc'
 import type { MicDeviceInfo, MicTestResult } from './protocol'
-import { cleanMarkdownForSpeech, StreamingSentenceSplitter } from './speech-text-cleaner'
+import {
+  cleanMarkdownForSpeech,
+  isSilentAssistantPlaceholder,
+  StreamingSentenceSplitter
+} from './speech-text-cleaner'
 import {
   computeCrossDeviceMuteMs,
   POST_PLAYBACK_COOLDOWN_MS,
@@ -116,6 +121,9 @@ function makeFakeMicDevice(): MicDeviceInfo {
 class FakeMicRecorder implements MicRecorderDriver {
   monitoring = false
   capturing = false
+  firstFrame = false
+  firstFrameLatency: number | null = null
+  lastStderr: string | null = null
   beginCaptureCalls: boolean[] = []
   discardCount = 0
   stopCount = 0
@@ -139,6 +147,15 @@ class FakeMicRecorder implements MicRecorderDriver {
   isCapturing(): boolean {
     return this.capturing
   }
+  hasFirstFrame(): boolean {
+    return this.firstFrame
+  }
+  getFirstFrameLatencyMs(): number | null {
+    return this.firstFrameLatency
+  }
+  getLastStderr(): string | null {
+    return this.lastStderr
+  }
   async startMonitoring(
     _device: MicDeviceInfo,
     callbacks: {
@@ -147,7 +164,12 @@ class FakeMicRecorder implements MicRecorderDriver {
     }
   ): Promise<void> {
     this.monitoring = true
+    this.firstFrame = false
     this.callbacks = callbacks
+  }
+  emitFirstFrame(features: PcmFrameFeatures): void {
+    this.firstFrame = true
+    this.callbacks?.onFrame(features, 60)
   }
   beginCapture(includePreRoll = true): void {
     this.capturing = true
@@ -164,6 +186,7 @@ class FakeMicRecorder implements MicRecorderDriver {
   stopMonitoring(): void {
     this.monitoring = false
     this.capturing = false
+    this.firstFrame = false
     this.stopCount += 1
   }
   async testMicrophone(device: MicDeviceInfo): Promise<MicTestResult> {
@@ -293,18 +316,21 @@ test('Edge-TTS protocol helpers produce valid Sec-MS-GEC v2, SSML, rate, and pro
   )
 })
 
-test('proxy strategy tries direct first when proxyUrl is empty, then falls back to env and Windows proxy', async () => {
-  const attempted: (string | null)[] = []
+test('proxy strategy tries direct first with 4500ms connect timeout, then falls back smoothly on edge_tls_timeout', async () => {
+  resetEdgeTtsClientStateForTest()
+  const attempted: Array<{ proxyUrl: string | null; connectTimeoutMs?: number }> = []
+  const logs: string[] = []
   const fakeMp3 = Buffer.from([0xff, 0xf3, 0x48, 0xc4, 0x00, 0x01])
   const result = await synthesizeEdgeMp3({
     text: 'hello',
     proxyUrl: '',
     env: { HTTPS_PROXY: 'http://127.0.0.1:7891' },
     readSystemProxy: async () => 'http://127.0.0.1:7890',
-    attemptOnce: async ({ proxyUrl }) => {
-      attempted.push(proxyUrl)
+    onLog: (m) => logs.push(m),
+    attemptOnce: async ({ proxyUrl, connectTimeoutMs }) => {
+      attempted.push({ proxyUrl, connectTimeoutMs })
       if (proxyUrl === null) {
-        throw new Error('direct_failed')
+        throw new Error('edge_tls_timeout(4500ms)')
       }
       if (proxyUrl === 'http://127.0.0.1:7891') {
         throw new Error('env_proxy_failed')
@@ -312,8 +338,31 @@ test('proxy strategy tries direct first when proxyUrl is empty, then falls back 
       return fakeMp3
     }
   })
-  assert.deepEqual(attempted, [null, 'http://127.0.0.1:7891', 'http://127.0.0.1:7890'])
+  assert.deepEqual(
+    attempted.map((a) => a.proxyUrl),
+    [null, 'http://127.0.0.1:7891', 'http://127.0.0.1:7890']
+  )
+  assert.equal(attempted[0]!.connectTimeoutMs, 4_500)
   assert.equal(result.route, 'proxy:127.0.0.1:7890')
+  assert.ok(logs.some((l) => l.includes('falling back')))
+
+  // When no proxy is configured, transient edge_tls_timeout retries direct once before failing.
+  let directTries = 0
+  const retryResult = await synthesizeEdgeMp3({
+    text: 'retry-direct',
+    proxyUrl: '',
+    env: {},
+    readSystemProxy: async () => null,
+    attemptOnce: async () => {
+      directTries += 1
+      if (directTries === 1) {
+        throw new Error('edge_tls_timeout(4500ms)')
+      }
+      return fakeMp3
+    }
+  })
+  assert.equal(directTries, 2)
+  assert.equal(retryResult.route, 'direct')
 })
 
 test('canonicalJson, clientOperationId, payloadFingerprint, and audio prompt header match Orca contract', () => {
@@ -480,6 +529,13 @@ test('speech-text-cleaner strips paths, URLs, UUIDs, hashes, tables, and code fe
   assert.deepEqual(s1, ['第一句话已经完全结束了。'])
   const s2 = splitter.flush('第一句话已经完全结束了。第二句还没说完就结束。')
   assert.deepEqual(s2, ['第二句还没说完就结束。'])
+
+  // Silent assistant placeholder NO_REPLY must be filtered completely.
+  assert.equal(isSilentAssistantPlaceholder('NO_REPLY'), true)
+  assert.equal(isSilentAssistantPlaceholder('  no_reply \n'), true)
+  assert.equal(isSilentAssistantPlaceholder('NO_REPLY 后面还有正文'), false)
+  assert.equal(cleanMarkdownForSpeech('NO_REPLY'), '')
+  assert.equal(cleanMarkdownForSpeech('  no_reply  '), '')
 })
 
 test('DirectShow parser prefers pure-ASCII Alternative Name and PCM/WAV/VAD helpers work', () => {
@@ -574,6 +630,7 @@ test('DirectShow parser prefers pure-ASCII Alternative Name and PCM/WAV/VAD help
 test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown, cross-device mute, and routing', async () => {
   let fakeNow = 10_000
   const spokenTexts: string[] = []
+  const playbackEvents: Array<{ playing: boolean; transition: string; reason: string }> = []
   const fakeMp3 = Buffer.from([0xff, 0xf3, 0x48, 0xc4, 0x01, 0x02])
   const rpc = makeFakeRpc()
   const mic = new FakeMicRecorder()
@@ -588,7 +645,10 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
         return { audio: fakeMp3, route: 'direct' }
       },
       playMp3Buffer: async () => ({ backend: 'ffplay' }),
-      onStateChange: ({ playing, reason }) => orchestrator.handlePlaybackStateChange(playing, reason)
+      onStateChange: ({ playing, transition, reason }) => {
+        playbackEvents.push({ playing, transition, reason })
+        orchestrator.handlePlaybackStateChange(playing, reason, transition)
+      }
     })),
     discoverMicrophones: async () => ({
       ffmpegPath: 'C:\\ffmpeg\\ffmpeg.exe',
@@ -611,31 +671,6 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
       false
     )
 
-    // 1. Tap-to-record (start -> stop & send with duration + size metadata).
-    await orchestrator.toggleCapture()
-    assert.equal(orchestrator.snapshot().phase, 'recording')
-    fakeNow += 3_000
-    assert.equal(orchestrator.snapshot().recordingElapsedSec, 3)
-
-    await orchestrator.toggleCapture()
-    assert.equal(orchestrator.snapshot().phase, 'idle')
-    assert.equal(rpc.uploaded.length, 1)
-    assert.equal(rpc.sentPrompts.length, 1)
-    assert.equal(rpc.sentPrompts[0]!.sessionId, 'session-active-1')
-    assert.equal(rpc.sentPrompts[0]!.durationMs, 12_300)
-    assert.equal(rpc.sentPrompts[0]!.byteLength, 72 * 1024)
-
-    // 2. Tap-to-record cancel discards without sending.
-    await orchestrator.toggleCapture()
-    assert.equal(orchestrator.snapshot().phase, 'recording')
-    await orchestrator.cancelOrStop()
-    assert.equal(orchestrator.snapshot().phase, 'idle')
-    assert.equal(mic.discardCount, 1)
-    assert.equal(rpc.sentPrompts.length, 1)
-
-    // 3b. Hands-free VAD auto-capture -> silence auto-commit & upload/send!
-    await orchestrator.updateConfig({ captureMode: 'hands-free' })
-    assert.equal(orchestrator.snapshot().phase, 'armed')
     const speechFrame: PcmFrameFeatures = {
       rmsDb: -16,
       voiceBandDb: -17,
@@ -656,6 +691,47 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
       allZero: false,
       frameMs: 60
     }
+
+    // 1a. Tap-to-record cold start enters 'starting'; stopping before first PCM frame surfaces clear waitedMs message.
+    await orchestrator.toggleCapture()
+    assert.equal(orchestrator.snapshot().phase, 'starting')
+    fakeNow += 650
+    await orchestrator.toggleCapture()
+    assert.equal(orchestrator.snapshot().phase, 'idle')
+    assert.match(orchestrator.snapshot().lastError ?? '', /麦克风启动中未采集到音频.*650ms/)
+    assert.equal(rpc.sentPrompts.length, 0)
+
+    // 1b. Tap-to-record cold start -> first PCM frame arrives -> enters 'recording' with latency -> stop & send!
+    await orchestrator.toggleCapture()
+    assert.equal(orchestrator.snapshot().phase, 'starting')
+    fakeNow += 850
+    mic.emitFirstFrame(speechFrame)
+    assert.equal(orchestrator.snapshot().phase, 'recording')
+    assert.equal(orchestrator.snapshot().micFirstFrameLatencyMs, 850)
+    fakeNow += 3_000
+    assert.equal(orchestrator.snapshot().recordingElapsedSec, 3)
+
+    await orchestrator.toggleCapture()
+    assert.equal(orchestrator.snapshot().phase, 'idle')
+    assert.equal(rpc.uploaded.length, 1)
+    assert.equal(rpc.sentPrompts.length, 1)
+    assert.equal(rpc.sentPrompts[0]!.sessionId, 'session-active-1')
+    assert.equal(rpc.sentPrompts[0]!.durationMs, 12_300)
+    assert.equal(rpc.sentPrompts[0]!.byteLength, 72 * 1024)
+
+    // 2. Tap-to-record cancel discards without sending (works in both 'starting' and 'recording').
+    await orchestrator.toggleCapture()
+    assert.equal(orchestrator.snapshot().phase, 'starting')
+    mic.emitFirstFrame(speechFrame)
+    assert.equal(orchestrator.snapshot().phase, 'recording')
+    await orchestrator.cancelOrStop()
+    assert.equal(orchestrator.snapshot().phase, 'idle')
+    assert.equal(mic.discardCount, 2)
+    assert.equal(rpc.sentPrompts.length, 1)
+
+    // 3b. Hands-free VAD auto-capture -> silence auto-commit & upload/send!
+    await orchestrator.updateConfig({ captureMode: 'hands-free' })
+    assert.equal(orchestrator.snapshot().phase, 'armed')
     for (let i = 0; i < 10; i++) {
       orchestrator.handleMicFrame(speechFrame, (i + 1) * 60)
     }
@@ -680,6 +756,7 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
     assert.notEqual(orchestrator.snapshot().phase, 'recording')
 
     // Manual tap MUST immediately override cross-device mute!
+    mic.firstFrame = true
     await orchestrator.toggleCapture()
     assert.equal(orchestrator.snapshot().phase, 'recording')
     await orchestrator.cancelOrStop()
@@ -691,7 +768,8 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
     assert.equal(orchestrator.isHandsFreeMuted(fakeNow + 400), true)
     assert.equal(orchestrator.isHandsFreeMuted(fakeNow + 800), false)
 
-    // 5. History baseline tail does NOT speak old messages; incremental after speaks only new root assistant text.
+    // 5. History baseline tail does NOT speak old messages; incremental after uses window.nextCursor
+    //    (not liveCursor), skips NO_REPLY without overwriting lastReplyText, and speaks new root replies.
     rpc.historyQueue.push(
       {
         ok: true,
@@ -706,7 +784,7 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
               body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: '旧消息不该被重新播报。' }] }
             }
           ],
-          window: { oldest: null, newest: null, nextCursor: { epoch: 'e1', sequence: 20 } },
+          window: { oldest: null, newest: null, nextCursor: { epoch: 'e1', sequence: 10 } },
           liveCursor: { epoch: 'e1', sequence: 20 },
           latestTurn: null
         }
@@ -730,19 +808,56 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
             }
           ],
           window: { oldest: null, newest: null, nextCursor: { epoch: 'e1', sequence: 21 } },
-          liveCursor: { epoch: 'e1', sequence: 21 },
+          liveCursor: { epoch: 'e1', sequence: 25 },
+          hasNewer: true,
           latestTurn: { itemId: 't-1', observedAt: fakeNow, turn: { state: 'completed' } }
+        }
+      },
+      {
+        ok: true,
+        page: {
+          sessionId: 'session-active-1',
+          epoch: 'e1',
+          fence: 9,
+          direction: 'after',
+          items: [
+            {
+              itemId: 'silent-no-reply',
+              body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: 'NO_REPLY' }] }
+            }
+          ],
+          window: { oldest: null, newest: null, nextCursor: { epoch: 'e1', sequence: 25 } },
+          liveCursor: { epoch: 'e1', sequence: 25 },
+          hasNewer: false,
+          latestTurn: { itemId: 't-2', observedAt: fakeNow + 100, turn: { state: 'completed' } }
         }
       }
     )
 
+    playbackEvents.length = 0
     await orchestrator.pollHistoryOnce()
     assert.deepEqual(spokenTexts, [])
     await orchestrator.pollHistoryOnce()
     await new Promise((r) => setTimeout(r, 40))
     assert.deepEqual(spokenTexts, ['新的主回复到了，请查收！'])
 
-    // Verify (sessionId, itemId, sentenceIndex) dedupe & replayLast().
+    // Enqueueing must NEVER emit 'ended' transition (no spurious cooldown on 'enqueued')!
+    assert.equal(
+      playbackEvents.some((e) => e.reason === 'enqueued' && e.transition === 'ended'),
+      false
+    )
+    assert.equal(
+      playbackEvents.filter((e) => e.transition === 'ended').length,
+      1
+    )
+
+    // Subsequent NO_REPLY turn must NOT be spoken AND must NOT overwrite lastReplyText!
+    await orchestrator.pollHistoryOnce()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.deepEqual(spokenTexts, ['新的主回复到了，请查收！'])
+    assert.equal(player.getLastReplyText(), '新的主回复到了，请查收！')
+
+    // Verify (sessionId, itemId, sentenceIndex) dedupe & replayLast() still replays previous real reply.
     const addedFirst = player.enqueueSentence({
       sessionId: 'session-active-1',
       itemId: 'new-1',
@@ -750,9 +865,50 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
       text: '新的主回复到了，请查收！'
     })
     assert.equal(addedFirst, false)
+    playbackEvents.length = 0
     orchestrator.replayLast()
     await new Promise((r) => setTimeout(r, 40))
     assert.equal(spokenTexts.length, 2)
+    assert.equal(spokenTexts[1], '新的主回复到了，请查收！')
+    // Replay must trigger exactly ONE 'ended' transition after real playback completes, never on 'enqueued'.
+    assert.equal(
+      playbackEvents.filter((e) => e.transition === 'ended').length,
+      1
+    )
+
+    // Verify rapid back-to-back replayLast() while a previous multi-sentence drain is mid-synthesis
+    // immediately starts draining the new generation without stranding sentences or spamming ended!
+    let slowRelease!: () => void
+    const slowStarted = new Promise<void>((r) => setTimeout(r, 1))
+    const replayedItems: string[] = []
+    const replayEndedReasons: string[] = []
+    const stressPlayer = new DesktopAudioPlayer({
+      synthesize: async ({ text }) => {
+        replayedItems.push(text)
+        if (replayedItems.length === 1) {
+          await new Promise<void>((resolve) => {
+            slowRelease = resolve
+          })
+        }
+        return { audio: fakeMp3, route: 'direct' }
+      },
+      playMp3Buffer: async () => ({ backend: 'ffplay' }),
+      onStateChange: ({ transition, reason }) => {
+        if (transition === 'ended') {
+          replayEndedReasons.push(reason)
+        }
+      }
+    })
+    stressPlayer.rememberReplyText('第一句话测试内容。第二句话测试内容。第三句话测试内容。')
+    stressPlayer.replayLast({ voice: 'zh-CN-XiaoyiNeural', rate: 1 })
+    await slowStarted
+    // Trigger second replay while generation 1 is suspended awaiting synthesis!
+    stressPlayer.replayLast({ voice: 'zh-CN-XiaoyiNeural', rate: 1 })
+    slowRelease?.()
+    await new Promise((r) => setTimeout(r, 60))
+    assert.ok(replayedItems.length >= 4)
+    assert.deepEqual(replayEndedReasons, ['playback_end'])
+    stressPlayer.dispose()
 
     // 6. Phone-only route suppresses desktop speaking; desktop route enables it.
     await orchestrator.updateConfig({ playbackRoute: 'phone' })
@@ -760,9 +916,10 @@ test('VoiceOrchestrator covers tap-to-record, cancel, hands-free, echo cooldown,
     await orchestrator.updateConfig({ playbackRoute: 'desktop' })
     assert.equal(orchestrator.shouldSpeakOnDesktop(), true)
 
-    // Verify extractRootAssistantMessages ignores failure/subagent blocks.
+    // Verify extractRootAssistantMessages ignores failure/subagent/NO_REPLY blocks.
     const extracted = extractRootAssistantMessages([
       { itemId: 'a', agentId: 'child', body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: 'ignore' }] } },
+      { itemId: 'nr', body: { kind: 'message', role: 'assistant', blocks: [{ type: 'text', text: ' NO_REPLY ' }] } },
       {
         itemId: 'b',
         body: {
@@ -815,7 +972,7 @@ test('worker activates fast, serves /health with playbackRoute, updates 3 status
     }
     assert.equal(parsed.ok, true)
     assert.equal(parsed.service, 'orca-edge-tts-relay')
-    assert.equal(parsed.version, '0.2.0')
+    assert.equal(parsed.version, '0.2.1')
     assert.equal(parsed.port, port)
     assert.equal(parsed.playbackRoute, 'both')
     assert.equal(parsed.captureMode, 'tap')

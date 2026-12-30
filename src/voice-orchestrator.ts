@@ -6,7 +6,12 @@
  *   in `both` mode, mute desktop hands-free VAD for `Math.ceil(bytes / 6000) * 1000 + 800` ms whenever a phone calls `/tts`.
  * - Tap-to-record (default, no hold-to-talk) + Hands-free auto VAD -> 48k .m4a (fallback .wav) -> attachment upload + 200ms settle + `agentSession.send`.
  */
-import { clampSpeechRate, DesktopAudioPlayer, resolveMediaBinary } from './desktop-audio-player'
+import {
+  clampSpeechRate,
+  DesktopAudioPlayer,
+  resolveMediaBinary,
+  type PlaybackTransition
+} from './desktop-audio-player'
 import {
   DesktopMicRecorder,
   listDirectShowMicrophones,
@@ -48,6 +53,7 @@ export const POLL_IDLE_MS = 1_500
 export const POST_PLAYBACK_COOLDOWN_MS = 700
 export const POST_COOLDOWN_CALIBRATION_MS = 500
 const ACTIVE_BOOST_WINDOW_MS = 20_000
+const ACTIVE_TAB_SYNC_INTERVAL_MS = 3_000
 const MAX_DIAG_ENTRIES = 80
 const METER_PUSH_INTERVAL_MS = 220
 
@@ -134,6 +140,8 @@ export class VoiceOrchestrator {
   private micLevelRatio = 0.04
   private micRmsDb = -60
   private noiseFloorDb = -52
+  private micOpeningStartedAt: number | null = null
+  private micFirstFrameLatencyMs: number | null = null
   private recordingStartedAt: number | null = null
   private isManualTapRecording = false
   private lastSentSummary: string | null = null
@@ -145,6 +153,7 @@ export class VoiceOrchestrator {
   private crossMuteTimer: ReturnType<typeof setTimeout> | null = null
   private recordingTickTimer: ReturnType<typeof setInterval> | null = null
   private lastMeterPushAt = 0
+  private lastActiveTabSyncAt = 0
 
   // History polling state
   private pollTimer: ReturnType<typeof setTimeout> | null = null
@@ -173,7 +182,8 @@ export class VoiceOrchestrator {
       options.player ??
       new DesktopAudioPlayer({
         log: (m) => this.recordLog('info', 'player', m),
-        onStateChange: ({ playing, reason }) => this.handlePlaybackStateChange(playing, reason),
+        onStateChange: ({ playing, transition, reason }) =>
+          this.handlePlaybackStateChange(playing, reason, transition),
         onError: (msg) => this.surfaceError('player', msg)
       })
     this.recorder =
@@ -251,6 +261,8 @@ export class VoiceOrchestrator {
       noiseFloorDb: Math.round(this.noiseFloorDb * 10) / 10,
       recordingStartedAt: this.recordingStartedAt,
       recordingElapsedSec,
+      micFirstFrameLatencyMs: this.micFirstFrameLatencyMs ?? this.recorder.getFirstFrameLatencyMs(),
+      lastMicStderr: this.recorder.getLastStderr(),
       speakingQueueLength: this.player.getQueueLength(),
       speakingBackend: this.player.getActiveBackend(),
       canReplayLast: this.player.getLastReplyText() !== null,
@@ -265,7 +277,7 @@ export class VoiceOrchestrator {
   }
 
   private computeEffectivePhase(nowMs: number): VoicePhase {
-    if (this.phase === 'recording' || this.phase === 'uploading') {
+    if (this.phase === 'starting' || this.phase === 'recording' || this.phase === 'uploading') {
       return this.phase
     }
     if (this.player.isPlaying()) {
@@ -406,11 +418,20 @@ export class VoiceOrchestrator {
     this.emitSnapshot()
   }
 
-  handlePlaybackStateChange(playing: boolean, reason: string): void {
+  handlePlaybackStateChange(
+    playing: boolean,
+    reason: string,
+    transition: PlaybackTransition = playing ? 'started' : 'ended'
+  ): void {
     if (this.disposed) {
       return
     }
-    if (playing) {
+    if (transition === 'queue_updated') {
+      // Enqueueing sentences only updates queue length; never treat it as playback ending!
+      this.emitSnapshot()
+      return
+    }
+    if (playing || transition === 'started') {
       // Pause hands-free VAD during desktop speaker playback (never cancel manual tap recording).
       if (this.phase === 'recording' && !this.isManualTapRecording) {
         this.recorder.discardCapture()
@@ -423,7 +444,7 @@ export class VoiceOrchestrator {
       return
     }
 
-    // Playback ended: apply 700ms echo cooldown, then 500ms fast noise recalibration.
+    // Genuine playback end (playing transitioned true -> false): apply 700ms cooldown + 500ms noise recalibration.
     const nowMs = this.now()
     this.echoCooldownUntil = Math.max(this.echoCooldownUntil, nowMs + POST_PLAYBACK_COOLDOWN_MS)
     this.recordLog(
@@ -632,6 +653,7 @@ export class VoiceOrchestrator {
       this.resetHistoryTracking()
       if (resolvedId) {
         this.recordLog('info', 'target', `target session -> ${resolvedLabel} (${resolvedId})`)
+        this.scheduleNextPoll(50)
       }
     } else {
       this.activeSessionLabel = resolvedLabel
@@ -664,6 +686,25 @@ export class VoiceOrchestrator {
       return this.snapshot()
     }
 
+    if (this.phase === 'starting') {
+      const waitedMs =
+        this.micOpeningStartedAt !== null ? Math.max(0, this.now() - this.micOpeningStartedAt) : 0
+      const stderr = this.recorder.getLastStderr()
+      this.recorder.discardCapture()
+      if (this.config.captureMode === 'tap') {
+        this.recorder.stopMonitoring()
+      }
+      this.micOpeningStartedAt = null
+      this.recordingStartedAt = null
+      this.isManualTapRecording = false
+      this.phase = this.config.captureMode === 'hands-free' ? 'armed' : 'idle'
+      const msg = stderr
+        ? `麦克风采集异常（等待 ${waitedMs}ms）：${stderr}`
+        : `麦克风启动中未采集到音频（已等待 ${waitedMs}ms，设备冷启动约需 1 秒），请等待状态变为「录音中」后再停止`
+      this.surfaceError('capture', msg)
+      return this.snapshot()
+    }
+
     if (this.phase === 'recording') {
       await this.commitCurrentCapture(0)
       return this.snapshot()
@@ -685,6 +726,7 @@ export class VoiceOrchestrator {
     }
 
     try {
+      const alreadyStreaming = this.recorder.isMonitoring() && this.recorder.hasFirstFrame()
       if (!this.recorder.isMonitoring()) {
         await this.recorder.startMonitoring(device, {
           onFrame: (features, dur) => this.handleMicFrame(features, dur),
@@ -694,14 +736,24 @@ export class VoiceOrchestrator {
       this.silenceWatchdog.reset()
       this.vad.forceBeginSpeaking()
       this.isManualTapRecording = true
-      this.recorder.beginCapture(this.config.captureMode === 'hands-free')
-      this.recordingStartedAt = this.now()
-      this.phase = 'recording'
-      this.startRecordingTimer()
-      this.recordLog('info', 'capture', `manual tap recording started on "${device.friendlyName}"`)
+      this.recorder.beginCapture(alreadyStreaming && this.config.captureMode === 'hands-free')
+      if (alreadyStreaming) {
+        this.micOpeningStartedAt = null
+        this.micFirstFrameLatencyMs = 0
+        this.recordingStartedAt = this.now()
+        this.phase = 'recording'
+        this.startRecordingTimer()
+        this.recordLog('info', 'capture', `manual tap recording started on "${device.friendlyName}" (warm)`)
+      } else {
+        this.micOpeningStartedAt = this.now()
+        this.recordingStartedAt = null
+        this.phase = 'starting'
+        this.recordLog('info', 'capture', `opening mic "${device.friendlyName}" (waiting for first PCM frame)`)
+      }
       this.emitSnapshot()
     } catch (err) {
       this.isManualTapRecording = false
+      this.micOpeningStartedAt = null
       this.phase = this.config.captureMode === 'hands-free' ? 'armed' : 'error'
       this.surfaceError('capture', `启动录音失败: ${errorMessage(err)}`)
     }
@@ -714,10 +766,11 @@ export class VoiceOrchestrator {
       return this.snapshot()
     }
     let acted = false
-    if (this.phase === 'recording') {
+    if (this.phase === 'starting' || this.phase === 'recording') {
       this.recorder.discardCapture()
       this.vad.reset(false)
       this.stopRecordingTimer()
+      this.micOpeningStartedAt = null
       this.recordingStartedAt = null
       this.isManualTapRecording = false
       if (this.config.captureMode === 'tap') {
@@ -882,6 +935,21 @@ export class VoiceOrchestrator {
       this.emitSnapshot()
     }
 
+    // Transition 'starting' -> 'recording' on the very first real PCM frame from the microphone.
+    if (this.isManualTapRecording && this.phase === 'starting') {
+      const nowMs = this.now()
+      const latencyMs =
+        this.micOpeningStartedAt !== null ? Math.max(0, nowMs - this.micOpeningStartedAt) : 0
+      this.micFirstFrameLatencyMs = latencyMs
+      this.micOpeningStartedAt = null
+      this.recordingStartedAt = nowMs
+      this.phase = 'recording'
+      this.startRecordingTimer()
+      this.recordLog('info', 'capture', `mic ready (first PCM frame in ${latencyMs}ms), recording started`)
+      this.emitSnapshot()
+      return
+    }
+
     // Manual tap mode never auto-commits or auto-discards on silence; user taps again to send.
     if (this.isManualTapRecording) {
       const t = this.now()
@@ -960,10 +1028,20 @@ export class VoiceOrchestrator {
         this.recorder.stopMonitoring()
       }
       if (!captured.ok) {
-        if (captured.error === 'empty_capture' || captured.error === 'too_short') {
-          this.recordLog('warn', 'capture', `recording skipped: ${captured.error}`)
+        if (captured.error === 'empty_capture') {
+          const stderr = captured.detailStderr || this.recorder.getLastStderr()
+          const waitedMs = captured.waitedMs ?? 0
+          const msg = stderr
+            ? `麦克风采集异常（未收到音频）：${stderr}`
+            : `麦克风启动中未采集到音频（首包等待 ${waitedMs}ms），请等待状态变为「录音中」后再停止`
+          this.recordLog('warn', 'capture', `recording skipped: empty_capture (waited=${waitedMs}ms stderr=${stderr ?? 'none'})`)
           if (wasManual) {
-            this.lastError = '录音时间过短，未发送'
+            this.lastError = msg
+          }
+        } else if (captured.error === 'too_short') {
+          this.recordLog('warn', 'capture', 'recording skipped: too_short')
+          if (wasManual) {
+            this.lastError = '录音时间过短（不足 0.3 秒），未发送'
           }
         } else {
           this.surfaceError('capture', `录音封装失败: ${captured.error}`)
@@ -1059,6 +1137,39 @@ export class VoiceOrchestrator {
     this.pollInFlight = true
     let nextDelay = POLL_IDLE_MS
     try {
+      // Periodically sync active tab within the same workspace when following active tab.
+      if (
+        this.targetMode === 'follow-active' &&
+        this.focusedWorkspaceId &&
+        this.now() - this.lastActiveTabSyncAt >= ACTIVE_TAB_SYNC_INTERVAL_MS
+      ) {
+        this.lastActiveTabSyncAt = this.now()
+        try {
+          const tabs = await this.rpc.listSessionTabs(this.focusedWorkspaceId)
+          const chatTabs = tabs.filter(
+            (t) =>
+              t.type === 'agent-session' &&
+              typeof t.sessionId === 'string' &&
+              t.sessionId.length > 0 &&
+              !isGroupBotSessionId(t.sessionId)
+          )
+          const picked = chatTabs.find((t) => t.isActive) ?? chatTabs[0] ?? null
+          if (picked?.sessionId && picked.sessionId !== this.activeSessionId) {
+            this.activeSessionId = picked.sessionId
+            this.activeSessionLabel = `当前标签: ${picked.title || picked.agent || picked.sessionId.slice(0, 12)}`
+            this.resetHistoryTracking()
+            this.recordLog(
+              'info',
+              'target',
+              `active tab switched -> ${this.activeSessionLabel} (${picked.sessionId})`
+            )
+            this.emitSnapshot()
+          }
+        } catch {
+          // ignore transient tab sync failures; history poll handles RPC status
+        }
+      }
+
       const sessionId = this.activeSessionId
       if (!sessionId || this.rpcState === 'unavailable') {
         nextDelay = POLL_IDLE_MS
@@ -1073,7 +1184,7 @@ export class VoiceOrchestrator {
         })
         const page = tailRes.page
         this.historySessionId = sessionId
-        this.historyCursor = page.liveCursor ?? page.window.nextCursor
+        this.historyCursor = page.liveCursor ?? page.window.newest ?? page.window.nextCursor
         if (typeof page.fence === 'number') {
           this.historyFence = page.fence
         }
@@ -1088,6 +1199,11 @@ export class VoiceOrchestrator {
         }
         this.rpcState = 'connected'
         this.rpcError = null
+        this.recordLog(
+          'info',
+          'poll',
+          `baseline ready session=${sessionId.slice(0, 8)} seq=${this.historyCursor?.sequence ?? 0} existingMsgs=${existing.length}`
+        )
         nextDelay = this.isSessionActive(page) ? POLL_ACTIVE_MS : POLL_IDLE_MS
         return
       }
@@ -1103,11 +1219,15 @@ export class VoiceOrchestrator {
         this.historyFence = page.fence
       }
       if (!afterRes.ok) {
-        // Journal reset: re-baseline from returned tail page safely.
-        this.historyCursor = page.liveCursor ?? page.window.nextCursor
+        // Journal reset returns a tail/hydrate page: re-baseline from its head cursor safely.
+        this.historyCursor = page.liveCursor ?? page.window.newest ?? page.window.nextCursor
         this.baselineItemText.clear()
-        for (const msg of extractRootAssistantMessages(page.items)) {
+        const existing = extractRootAssistantMessages(page.items)
+        for (const msg of existing) {
           this.baselineItemText.set(msg.itemId, msg.text)
+        }
+        if (existing.length > 0) {
+          this.player.rememberReplyText(existing[existing.length - 1]!.text)
         }
         this.splitter.reset()
         this.currentAssistantItemId = null
@@ -1115,7 +1235,8 @@ export class VoiceOrchestrator {
         return
       }
 
-      this.historyCursor = page.liveCursor ?? page.window.nextCursor
+      // Advance `after` cursor via window.nextCursor (NOT liveCursor) so bounded pages with hasNewer never skip items!
+      this.historyCursor = page.window.nextCursor ?? page.liveCursor ?? this.historyCursor
       this.rpcState = 'connected'
       this.rpcError = null
 
@@ -1133,6 +1254,11 @@ export class VoiceOrchestrator {
         this.player.rememberReplyText(msg.text)
 
         if (this.currentAssistantItemId !== msg.itemId) {
+          // Flush any trailing clause from the previous assistant item before switching.
+          if (this.currentAssistantItemId) {
+            const prevTrailing = this.splitter.flush()
+            this.enqueueSpokenSentences(sessionId, this.currentAssistantItemId, prevTrailing)
+          }
           this.currentAssistantItemId = msg.itemId
           this.splitter.reset()
           if (baseline !== undefined && msg.text.startsWith(baseline)) {
@@ -1155,8 +1281,9 @@ export class VoiceOrchestrator {
         this.currentAssistantItemId = null
       }
 
-      nextDelay =
-        sawNewText || turnRunning || this.now() < this.activePollBoostUntil
+      nextDelay = page.hasNewer
+        ? 50
+        : sawNewText || turnRunning || this.now() < this.activePollBoostUntil
           ? POLL_ACTIVE_MS
           : POLL_IDLE_MS
     } catch (err) {
@@ -1185,9 +1312,11 @@ export class VoiceOrchestrator {
       return
     }
     const baseIdx = this.sentenceIndexByItem.get(itemId) ?? 0
-    if (this.shouldSpeakOnDesktop()) {
+    const speak = this.shouldSpeakOnDesktop()
+    let added = 0
+    if (speak) {
       for (let i = 0; i < sentences.length; i++) {
-        this.player.enqueueSentence({
+        const enqueued = this.player.enqueueSentence({
           sessionId,
           itemId,
           sentenceIndex: baseIdx + i,
@@ -1196,8 +1325,17 @@ export class VoiceOrchestrator {
           rate: this.config.speechRate,
           proxyUrl: this.config.proxyUrl
         })
+        if (enqueued) {
+          added += 1
+        }
       }
     }
+    const totalChars = sentences.reduce((sum, s) => sum + s.length, 0)
+    this.recordLog(
+      'info',
+      'auto-speak',
+      `session=${sessionId.slice(0, 8)} item=${itemId.slice(-12)} sentences=${sentences.length} enqueued=${added} chars=${totalChars} route=${this.config.playbackRoute} autoSpeak=${this.config.autoSpeak}`
+    )
     this.sentenceIndexByItem.set(itemId, baseIdx + sentences.length)
   }
 

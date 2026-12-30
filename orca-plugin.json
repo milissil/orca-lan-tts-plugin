@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "lan-tts-bridge",
   "name": "LAN TTS Bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Resident LAN Edge-TTS bridge (0.0.0.0:1235) and desktop voice chat (tap-to-record, hands-free VAD, real-time speaker playback, and cross-device echo guard).",
   "license": "MIT",
   "engines": {

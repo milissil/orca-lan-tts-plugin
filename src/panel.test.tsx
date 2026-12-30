@@ -65,6 +65,8 @@ function makeFull(overrides?: {
       noiseFloorDb: -52,
       recordingStartedAt: null,
       recordingElapsedSec: 0,
+      micFirstFrameLatencyMs: 840,
+      lastMicStderr: null,
       speakingQueueLength: 0,
       speakingBackend: null,
       canReplayLast: true,
@@ -184,7 +186,10 @@ test('panel supports tap-to-record, route/mode switches, mic test, TTS test, and
   assert.ok(view.find({ text: /8640 字节 MP3/ }))
   assert.ok(view.find({ text: /已外放/ }))
 
-  // Worker push surfaces real error without swallowing.
+  // Worker push surfaces starting phase and real errors without swallowing.
+  await view.post('voice.snapshotChanged', makeFull({ voice: { phase: 'starting' } }))
+  assert.ok(view.find({ text: /正在打开麦克风/ }))
+
   await view.post(
     'voice.snapshotChanged',
     makeFull({

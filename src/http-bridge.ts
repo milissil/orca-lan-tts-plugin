@@ -268,6 +268,7 @@ export class LanTtsBridgeServer {
         rate: 1,
         pitch: '+0Hz',
         proxyUrl: this.config.proxyUrl,
+        onLog: (m) => this.log(m),
         signal: input?.signal
       })
       const latencyMs = Date.now() - started
@@ -495,7 +496,7 @@ export class LanTtsBridgeServer {
         ok: true,
         service: 'orca-edge-tts-relay',
         plugin: 'lan-tts-bridge',
-        version: '0.2.0',
+        version: '0.2.1',
         port: this.boundPort,
         defaultVoice: this.config.defaultVoice,
         playbackRoute: routeMode,
@@ -562,7 +563,8 @@ export class LanTtsBridgeServer {
           voice,
           rate,
           pitch,
-          proxyUrl: this.config.proxyUrl
+          proxyUrl: this.config.proxyUrl,
+          onLog: (m) => this.log(m)
         })
         const latencyMs = Date.now() - started
         this.successCount += 1

@@ -139,6 +139,14 @@ function ttsStatusBarPatch(snapshot: BridgeStatusSnapshot): StatusBarPatch {
 
 function micStatusBarPatch(voice: VoiceStatusSnapshot): StatusBarPatch {
   switch (voice.phase) {
+    case 'starting':
+      return {
+        id: STATUS_BAR_MIC_ID,
+        text: '打开麦克风...',
+        icon: 'activity',
+        tone: 'warning',
+        tooltip: '正在冷启动麦克风（约 0.8~1.5s），请待状态变为「录音中」后再停止发送'
+      }
     case 'recording':
       return {
         id: STATUS_BAR_MIC_ID,
@@ -343,7 +351,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         orca,
         routeStatusBarPatch(voiceSnap.playbackRoute, voiceSnap.autoSpeak)
       )
-      pushPanelSnapshot(orca, voiceSnap.phase === 'recording' || voiceSnap.phase === 'uploading')
+      pushPanelSnapshot(
+        orca,
+        voiceSnap.phase === 'starting' ||
+          voiceSnap.phase === 'recording' ||
+          voiceSnap.phase === 'uploading'
+      )
     }
   })
 
@@ -384,6 +397,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeDisposables = [
     orca.commands.register('voice.toggleCapture', async () => {
       const snap = await orchestrator.toggleCapture()
+      if (snap.phase === 'starting') {
+        return '正在打开麦克风（待变为录音中后再按一次发送）'
+      }
       return snap.phase === 'recording' ? '已开始录音（再按一次停止并发送）' : '已停止录音'
     }),
     orca.commands.register('voice.cancelOrStop', async () => {

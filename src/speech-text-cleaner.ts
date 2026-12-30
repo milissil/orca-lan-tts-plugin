@@ -25,9 +25,18 @@ const UUID_RE = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[
 const LONG_HEX_HASH_RE = /\b(?:0x)?(?:(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{16,}|[0-9a-fA-F]{24,})\b/g
 const TABLE_DIVIDER_RE = /^\s*\|?[\s:-]+\|[\s|:-]*$/gm
 const TABLE_ROW_RE = /^\s*\|.*\|\s*$/gm
+const SILENT_NO_REPLY_RE = /^NO_REPLY$/i
+
+export function isSilentAssistantPlaceholder(raw: string | null | undefined): boolean {
+  if (typeof raw !== 'string') {
+    return true
+  }
+  const trimmed = raw.trim()
+  return trimmed.length === 0 || SILENT_NO_REPLY_RE.test(trimmed)
+}
 
 export function cleanMarkdownForSpeech(raw: string): string {
-  if (!raw) {
+  if (!raw || isSilentAssistantPlaceholder(raw)) {
     return ''
   }
   let text = raw

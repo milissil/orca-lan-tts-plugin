@@ -8,6 +8,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
+import { isSilentAssistantPlaceholder } from './speech-text-cleaner'
 import { formatRawAudioVoicePrompt } from './voice-vad'
 
 export const ATTACHMENT_CHUNK_BYTES = 384 * 1024
@@ -229,7 +230,7 @@ export function extractRootAssistantMessages(
       }
     }
     const combined = parts.join('\n').trim()
-    if (combined.length > 0) {
+    if (combined.length > 0 && !isSilentAssistantPlaceholder(combined)) {
       out.push({ itemId: item.itemId, text: combined })
     }
   }

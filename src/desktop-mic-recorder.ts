@@ -189,11 +189,17 @@ export type FinalizedAudioCapture =
   | {
       ok: false
       error: string
+      detailStderr?: string | null
+      waitedMs?: number
+      firstFrameReceived?: boolean
     }
 
 export type MicRecorderDriver = {
   isMonitoring(): boolean
   isCapturing(): boolean
+  hasFirstFrame(): boolean
+  getFirstFrameLatencyMs(): number | null
+  getLastStderr(): string | null
   startMonitoring(
     device: MicDeviceInfo,
     callbacks: {
@@ -236,6 +242,10 @@ export class DesktopMicRecorder implements MicRecorderDriver {
   private capturedChunks: Buffer[] = []
   private capturedBytes = 0
   private stoppingIntentionally = false
+  private monitoringStartedAt = 0
+  private firstFrameReceived = false
+  private firstFrameLatencyMs: number | null = null
+  private lastStderr: string | null = null
 
   constructor(options: { ffmpegPath?: string | null; log?: (message: string) => void } = {}) {
     this.ffmpegPath = options.ffmpegPath ?? null
@@ -258,6 +268,18 @@ export class DesktopMicRecorder implements MicRecorderDriver {
     return this.capturing
   }
 
+  hasFirstFrame(): boolean {
+    return this.firstFrameReceived
+  }
+
+  getFirstFrameLatencyMs(): number | null {
+    return this.firstFrameLatencyMs
+  }
+
+  getLastStderr(): string | null {
+    return this.lastStderr
+  }
+
   async startMonitoring(
     device: MicDeviceInfo,
     callbacks: {
@@ -278,23 +300,38 @@ export class DesktopMicRecorder implements MicRecorderDriver {
     this.capturedChunks = []
     this.capturedBytes = 0
     this.stoppingIntentionally = false
+    this.monitoringStartedAt = Date.now()
+    this.firstFrameReceived = false
+    this.firstFrameLatencyMs = null
+    this.lastStderr = null
 
     const inputSpec =
       process.platform === 'win32'
-        ? ['-f', 'dshow', '-audio_buffer_size', '40', '-i', `audio=${device.captureSpecifier}`]
+        ? ['-f', 'dshow', '-audio_buffer_size', '20', '-i', `audio=${device.captureSpecifier}`]
         : process.platform === 'darwin'
           ? ['-f', 'avfoundation', '-i', `:${device.captureSpecifier}`]
           : ['-f', 'pulse', '-i', device.captureSpecifier || 'default']
 
+    // Low-latency probe/buffer flags reduce Windows DirectShow first-frame cold-start latency.
     const args = [
       '-hide_banner',
       '-loglevel',
-      'error',
+      'warning',
+      '-fflags',
+      'nobuffer',
+      '-flags',
+      'low_delay',
+      '-probesize',
+      '32',
+      '-analyzeduration',
+      '0',
       ...inputSpec,
       '-ac',
       String(CAPTURE_CHANNELS),
       '-ar',
       String(CAPTURE_SAMPLE_RATE),
+      '-flush_packets',
+      '1',
       '-f',
       's16le',
       'pipe:1'
@@ -308,8 +345,18 @@ export class DesktopMicRecorder implements MicRecorderDriver {
 
     let stderrBuf = ''
     child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8')
       if (stderrBuf.length < 2048) {
-        stderrBuf += chunk.toString('utf8')
+        stderrBuf += text
+      }
+      const meaningful = stderrBuf
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !/Guessed Channel Layout/i.test(line))
+        .join(' | ')
+      if (meaningful) {
+        this.lastStderr = meaningful.slice(0, 500)
+        this.log(`ffmpeg dshow stderr: ${this.lastStderr}`)
       }
     })
 
@@ -322,6 +369,10 @@ export class DesktopMicRecorder implements MicRecorderDriver {
       while (offset + CAPTURE_FRAME_BYTES <= combined.length) {
         const frame = combined.subarray(offset, offset + CAPTURE_FRAME_BYTES)
         offset += CAPTURE_FRAME_BYTES
+        if (!this.firstFrameReceived) {
+          this.firstFrameReceived = true
+          this.firstFrameLatencyMs = Math.max(0, Date.now() - this.monitoringStartedAt)
+        }
         this.preRoll.push(frame)
         if (this.capturing && this.capturedBytes < MAX_CAPTURE_BYTES) {
           this.capturedChunks.push(Buffer.from(frame))
@@ -344,6 +395,7 @@ export class DesktopMicRecorder implements MicRecorderDriver {
       if (this.captureChild === child) {
         this.captureChild = null
       }
+      this.lastStderr = err.message
       if (!this.stoppingIntentionally) {
         callbacks.onError(`ffmpeg 麦克风采集启动失败: ${err.message}`)
       }
@@ -354,7 +406,8 @@ export class DesktopMicRecorder implements MicRecorderDriver {
         this.captureChild = null
       }
       if (!this.stoppingIntentionally && code !== 0) {
-        const detail = stderrBuf.trim() || `exit code ${code ?? 'null'}`
+        const detail = this.lastStderr || stderrBuf.trim() || `exit code ${code ?? 'null'}`
+        this.lastStderr = detail
         callbacks.onError(`麦克风采集意外中断: ${detail}`)
       }
     })
@@ -387,7 +440,15 @@ export class DesktopMicRecorder implements MicRecorderDriver {
     this.capturedBytes = 0
 
     if (totalBytes <= 0 || chunks.length === 0) {
-      return { ok: false, error: 'empty_capture' }
+      const waitedMs =
+        this.monitoringStartedAt > 0 ? Math.max(0, Date.now() - this.monitoringStartedAt) : 0
+      return {
+        ok: false,
+        error: 'empty_capture',
+        detailStderr: this.lastStderr,
+        waitedMs,
+        firstFrameReceived: this.firstFrameReceived
+      }
     }
 
     let pcm = Buffer.concat(chunks, totalBytes)
@@ -642,6 +703,7 @@ export class DesktopMicRecorder implements MicRecorderDriver {
   stopMonitoring(): void {
     this.stoppingIntentionally = true
     this.capturing = false
+    this.firstFrameReceived = false
     this.capturedChunks = []
     this.capturedBytes = 0
     this.remainder = Buffer.alloc(0)

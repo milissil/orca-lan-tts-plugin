@@ -7,6 +7,7 @@ export type VadSensitivity = 'high' | 'medium' | 'low'
 export type TargetMode = 'follow-active' | 'locked-bot'
 export type VoicePhase =
   | 'idle'
+  | 'starting'
   | 'armed'
   | 'recording'
   | 'uploading'
@@ -81,6 +82,8 @@ export type VoiceStatusSnapshot = {
   noiseFloorDb: number
   recordingStartedAt: number | null
   recordingElapsedSec: number
+  micFirstFrameLatencyMs: number | null
+  lastMicStderr: string | null
   speakingQueueLength: number
   speakingBackend: 'ffplay' | 'powershell' | null
   canReplayLast: boolean

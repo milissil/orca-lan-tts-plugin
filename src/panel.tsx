@@ -84,6 +84,8 @@ function voiceBadge(phase: VoicePhase): {
   tone: 'success' | 'neutral' | 'warning' | 'danger' | 'accent'
 } {
   switch (phase) {
+    case 'starting':
+      return { label: '打开麦克风...', tone: 'warning' }
     case 'recording':
       return { label: '录音中', tone: 'danger' }
     case 'uploading':
@@ -358,6 +360,7 @@ export default function Panel() {
   const { bridge, voice } = full
   const bBadge = bridgeBadge(bridge.state)
   const vBadge = voiceBadge(voice.phase)
+  const isStarting = voice.phase === 'starting'
   const isRecording = voice.phase === 'recording'
   const isSpeaking = voice.phase === 'speaking'
   const isRunning = bridge.state === 'running'
@@ -452,25 +455,27 @@ export default function Panel() {
           <Row gap="xs" wrap>
             <Button
               variant="solid"
-              tone={isRecording ? 'danger' : 'accent'}
-              icon={isRecording ? 'stop' : 'play'}
+              tone={isRecording ? 'danger' : isStarting ? 'warning' : 'accent'}
+              icon={isRecording ? 'stop' : isStarting ? 'activity' : 'play'}
               disabled={busy === 'capture' || voice.phase === 'uploading'}
               onPress={handleToggleCapture}
             >
               {voice.phase === 'uploading'
                 ? '正在发送原声...'
-                : isRecording
-                  ? `停止并发送 (${voice.recordingElapsedSec}s)`
-                  : '点按开始录音'}
+                : isStarting
+                  ? '正在打开麦克风...'
+                  : isRecording
+                    ? `停止并发送 (${voice.recordingElapsedSec}s)`
+                    : '点按开始录音'}
             </Button>
             <Button
               variant="outline"
-              tone={isRecording || isSpeaking ? 'warning' : 'neutral'}
+              tone={isStarting || isRecording || isSpeaking ? 'warning' : 'neutral'}
               icon="close"
-              disabled={busy === 'cancel' || (!isRecording && !isSpeaking)}
+              disabled={busy === 'cancel' || (!isStarting && !isRecording && !isSpeaking)}
               onPress={handleCancelOrStop}
             >
-              {isRecording ? '取消录音' : '停止播报'}
+              {isStarting || isRecording ? '取消录音' : '停止播报'}
             </Button>
             <Button
               variant="ghost"
@@ -677,7 +682,7 @@ export default function Panel() {
           {
             label: '麦克风设备',
             value: voice.detectedMic
-              ? `${voice.detectedMic.friendlyName} (${voice.detectedMic.isAsciiAlternative ? 'ASCII AltName' : 'Friendly'})`
+              ? `${voice.detectedMic.friendlyName} (${voice.detectedMic.isAsciiAlternative ? 'ASCII AltName' : 'Friendly'}${voice.micFirstFrameLatencyMs !== null ? `, 首帧 ${voice.micFirstFrameLatencyMs}ms` : ''})`
               : '未检测到'
           },
           {

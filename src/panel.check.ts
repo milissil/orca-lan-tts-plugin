@@ -68,6 +68,8 @@ function sampleFull(overrides?: {
       noiseFloorDb: -52,
       recordingStartedAt: null,
       recordingElapsedSec: 0,
+      micFirstFrameLatencyMs: 850,
+      lastMicStderr: null,
       speakingQueueLength: 0,
       speakingBackend: null,
       canReplayLast: true,
