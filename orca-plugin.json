@@ -1,0 +1,205 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "lan-tts-bridge",
+  "name": "LAN TTS Bridge",
+  "version": "0.2.0",
+  "description": "Resident LAN Edge-TTS bridge (0.0.0.0:1235) and desktop voice chat (tap-to-record, hands-free VAD, real-time speaker playback, and cross-device echo guard).",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "commands": [
+      {
+        "id": "voice.toggleCapture",
+        "title": "Voice: Start / Stop & Send Recording",
+        "when": "global"
+      },
+      {
+        "id": "voice.cancelOrStop",
+        "title": "Voice: Cancel Recording or Stop Playback",
+        "when": "global"
+      },
+      {
+        "id": "voice.cycleRoute",
+        "title": "Voice: Cycle Playback Route (Both / Desktop / Phone)",
+        "when": "global"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "voice.toggleCapture",
+        "key": "Mod+Shift+V",
+        "when": "global"
+      },
+      {
+        "command": "voice.cancelOrStop",
+        "key": "Mod+Shift+X",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "voice-mic",
+        "text": "语音 待命",
+        "icon": "play",
+        "tone": "neutral",
+        "tooltip": "点按开始/发送原声语音 (Ctrl+Shift+V)",
+        "command": "voice.toggleCapture"
+      },
+      {
+        "id": "voice-route",
+        "text": "双端播报",
+        "icon": "bell",
+        "tone": "accent",
+        "tooltip": "点击切换播报路由：双端同时 / 仅电脑 / 仅手机",
+        "command": "voice.cycleRoute"
+      },
+      {
+        "id": "tts-status",
+        "text": "TTS :1235",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "LAN TTS Bridge HTTP listener status"
+      }
+    ],
+    "panels": [
+      {
+        "id": "lan-tts-bridge",
+        "title": "LAN TTS Bridge",
+        "icon": "activity",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "settings": [
+      {
+        "key": "port",
+        "title": "Listen Port",
+        "description": "LAN TCP port bound on 0.0.0.0 (default 1235). Changing it restarts the listener.",
+        "type": "integer",
+        "default": 1235,
+        "minimum": 1024,
+        "maximum": 65535
+      },
+      {
+        "key": "defaultVoice",
+        "title": "Default Voice",
+        "description": "Default Microsoft Edge neural voice for both LAN requests and desktop playback.",
+        "type": "string",
+        "default": "zh-CN-XiaoyiNeural",
+        "placeholder": "zh-CN-XiaoyiNeural",
+        "maxLength": 128
+      },
+      {
+        "key": "speechRate",
+        "title": "Desktop Speech Rate",
+        "description": "Playback speed multiplier on desktop (0.5 to 2.0, default 1.0).",
+        "type": "number",
+        "default": 1,
+        "minimum": 0.5,
+        "maximum": 2
+      },
+      {
+        "key": "proxyUrl",
+        "title": "Outbound Proxy URL (Optional)",
+        "description": "Optional HTTP(S) proxy such as http://127.0.0.1:7890. Leave empty to connect directly first (Mihomo TUN compatible) and fall back to env or Windows system proxy on failure.",
+        "type": "string",
+        "default": "",
+        "placeholder": "http://127.0.0.1:7890",
+        "maxLength": 512
+      },
+      {
+        "key": "playbackRoute",
+        "title": "Playback Route",
+        "description": "Where assistant replies are spoken: both (phone + desktop with cross-device echo guard), desktop only, or phone only.",
+        "type": "string",
+        "default": "both",
+        "enum": [
+          "both",
+          "desktop",
+          "phone"
+        ],
+        "enumLabels": [
+          "双端同时 (both)",
+          "仅电脑 (desktop)",
+          "仅手机 (phone)"
+        ]
+      },
+      {
+        "key": "captureMode",
+        "title": "Desktop Voice Input Mode",
+        "description": "tap: click once to start recording and click again to send (no hold-to-talk). hands-free: automatic VAD capture and send.",
+        "type": "string",
+        "default": "tap",
+        "enum": [
+          "tap",
+          "hands-free"
+        ],
+        "enumLabels": [
+          "点按录音 (tap)",
+          "免提自动 (hands-free)"
+        ]
+      },
+      {
+        "key": "vadSensitivity",
+        "title": "Hands-Free VAD Sensitivity",
+        "description": "Voice activity detection threshold preset for hands-free capture.",
+        "type": "string",
+        "default": "medium",
+        "enum": [
+          "high",
+          "medium",
+          "low"
+        ],
+        "enumLabels": [
+          "灵敏 (high)",
+          "标准 (medium)",
+          "防噪 (low)"
+        ]
+      },
+      {
+        "key": "silenceTimeoutMs",
+        "title": "Hands-Free Silence Timeout (ms)",
+        "description": "How long silence must last in hands-free mode before committing and sending the recording.",
+        "type": "integer",
+        "default": 1300,
+        "minimum": 500,
+        "maximum": 4000
+      },
+      {
+        "key": "micDevice",
+        "title": "Microphone Device Override (Optional)",
+        "description": "Optional Windows DirectShow audio device Alternative Name (ASCII @device_cm_...) or friendly name. Leave empty for automatic detection.",
+        "type": "string",
+        "default": "",
+        "placeholder": "@device_cm_...",
+        "maxLength": 512
+      },
+      {
+        "key": "autoSpeak",
+        "title": "Auto-Speak Active Chat Replies on Desktop",
+        "description": "Automatically stream new assistant replies from the target chat to the desktop speaker when Playback Route is both or desktop.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  }
+}
